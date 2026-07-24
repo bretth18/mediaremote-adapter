@@ -256,13 +256,14 @@ public class MediaController {
             self.dataBufferSearchStart = self.dataBuffer.count
         }
 
+        // Intentional terminates remove this handler first, so it only
+        // reports unexpected termination. Report it even before the first
+        // event — a listener that dies at start must be restartable.
         listeningProcess?.terminationHandler = { [weak self] process in
             DispatchQueue.main.async {
                 self?.listeningProcess = nil
                 self?.listeningInputPipe = nil
-                if self?.eventCount != 0 {
-                    self?.onListenerTerminated?()
-                }
+                self?.onListenerTerminated?()
             }
         }
 
@@ -276,6 +277,8 @@ public class MediaController {
 
     public func stopListening() {
         (listeningProcess?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        // Intentional stop — do not report it as a termination.
+        listeningProcess?.terminationHandler = nil
         listeningProcess?.terminate()
         listeningProcess = nil
         listeningInputPipe = nil
@@ -401,6 +404,8 @@ public class MediaController {
 
     private func restartListeningProcess() {
         (listeningProcess?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        // Internal restart — do not report it as a termination.
+        listeningProcess?.terminationHandler = nil
         listeningProcess?.terminate()
         listeningProcess = nil
         listeningInputPipe = nil
