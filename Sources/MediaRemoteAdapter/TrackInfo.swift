@@ -135,8 +135,11 @@ public struct TrackInfo: Codable {
             self.shuffleMode = try? container.decodeIfPresent(ShuffleMode.self, forKey: .shuffleMode)
             self.repeatMode = try? container.decodeIfPresent(RepeatMode.self, forKey: .repeatMode)
             self.playbackRate = try container.decodeIfPresent(Double.self, forKey: .playbackRate)
-            self.contentItemIdentifier = try container.decodeIfPresent(String.self, forKey: .contentItemIdentifier)
-            self.albumiTunesStoreAdamIdentifier = try container.decodeIfPresent(String.self, forKey: .albumiTunesStoreAdamIdentifier)
+            // MediaRemote serializes these as a string or a number. A strict
+            // String decode throws on numeric Adam IDs and drops the whole
+            // payload for Apple Music streaming tracks.
+            self.contentItemIdentifier = Self.decodeStringOrNumber(container, key: .contentItemIdentifier)
+            self.albumiTunesStoreAdamIdentifier = Self.decodeStringOrNumber(container, key: .albumiTunesStoreAdamIdentifier)
 
             if let boolValue = try? container.decode(Bool.self, forKey: .isPlaying) {
                 self.isPlaying = boolValue
@@ -153,5 +156,17 @@ public struct TrackInfo: Codable {
                 self.artwork = nil
             }
         }
+
+        private static func decodeStringOrNumber(
+            _ container: KeyedDecodingContainer<CodingKeys>, key: CodingKeys
+        ) -> String? {
+            if let string = try? container.decodeIfPresent(String.self, forKey: key) {
+                return string
+            }
+            if let number = try? container.decodeIfPresent(Int64.self, forKey: key) {
+                return String(number)
+            }
+            return nil
+        }
     }
-} 
+}
