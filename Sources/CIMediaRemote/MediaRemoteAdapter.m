@@ -39,6 +39,19 @@ static void printErr(NSString *message) {
     fflush(stderr);
 }
 
+static void debugLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void debugLog(NSString *format, ...) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ enabled = getenv("MEDIAREMOTE_DEBUG") != NULL; });
+    if (!enabled) return;
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[[NSString alloc] initWithFormat:format arguments:args] autorelease];
+    va_end(args);
+    printErr([@"debug: " stringByAppendingString:message]);
+}
+
 static NSString *formatError(NSError *error) {
     return
         [NSString stringWithFormat:@"%@ (%@:%ld)", [error localizedDescription],
@@ -178,6 +191,8 @@ static void appForPID(int pid, void (^block)(NSRunningApplication *)) {
 // Last emitted state, so the periodic resync stays quiet when nothing
 // changed. Only touched on _queue.
 static NSString *_lastSignature = nil;
+// Artwork often lands after the metadata; recheck until it arrives.
+static BOOL _lastEmitHadArtwork = NO;
 
 static void setLastSignature(NSString *signature) {
     [_lastSignature release];
@@ -186,6 +201,7 @@ static void setLastSignature(NSString *signature) {
 
 static void printNil(void) {
     setLastSignature(@"NIL");
+    _lastEmitHadArtwork = NO;
     printOut(@"NIL");
 }
 
@@ -304,6 +320,11 @@ static BOOL perPlayerAvailable(void) {
     static BOOL available = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // Signatures were read from macOS 27, where the sticky election
+        // appears. Older systems keep the elected-client path.
+        NSOperatingSystemVersion minimum = {27, 0, 0};
+        if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:minimum]) return;
+        if (getenv("MEDIAREMOTE_DISABLE_PER_PLAYER") != NULL) return;
         void *handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
         if (!handle) return;
         _getClients = (MRGetClientsFn)dlsym(handle, "MRMediaRemoteGetNowPlayingClients");
@@ -322,13 +343,20 @@ static id clientValue(id client, NSString *key) {
     return [client valueForKey:key];
 }
 
+// Returns nil if MediaRemote rejects the client (it throws on type
+// mismatches); callers fall back to the elected-client path.
 static id playerPathForClient(id client) {
-    id origin = _getLocalOrigin ? _getLocalOrigin() : nil;
-    id path = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
-        [objc_getClass("MRPlayerPath") alloc],
-        NSSelectorFromString(@"initWithOrigin:client:player:"),
-        origin, client, nil);
-    return [path autorelease];
+    @try {
+        id origin = _getLocalOrigin ? _getLocalOrigin() : nil;
+        id path = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+            [objc_getClass("MRPlayerPath") alloc],
+            NSSelectorFromString(@"initWithOrigin:client:player:"),
+            origin, client, nil);
+        return [path autorelease];
+    } @catch (NSException *exception) {
+        printErr([NSString stringWithFormat:@"MRPlayerPath failed: %@", exception.reason]);
+        return nil;
+    }
 }
 
 // Web content plays from a helper process (com.apple.WebKit.GPU); report
@@ -389,8 +417,21 @@ static NSUInteger chooseClient(NSArray *clients, NSArray<NSNumber *> *states, in
     return 0;
 }
 
-// Identity of a payload without artwork, elapsed time or timestamp, so a
-// periodic resync does not re-emit for a player that is only advancing.
+// Where playback is anchored, coarsely: the wall time the track would have
+// started while playing, the position while paused. Steady playback keeps
+// it constant; a seek or restart moves it.
+static NSString *playbackAnchor(NSDictionary *info) {
+    double elapsed = [info[(NSString *)kMRMediaRemoteNowPlayingInfoElapsedTime] doubleValue];
+    double rate = [info[(NSString *)kMRMediaRemoteNowPlayingInfoPlaybackRate] doubleValue];
+    NSDate *timestamp = info[(NSString *)kMRMediaRemoteNowPlayingInfoTimestamp];
+    if (rate > 0 && [timestamp isKindOfClass:[NSDate class]]) {
+        return [NSString stringWithFormat:@"t%.0f", floor(([timestamp timeIntervalSince1970] - elapsed / rate) / 5)];
+    }
+    return [NSString stringWithFormat:@"p%.0f", floor(elapsed / 5)];
+}
+
+// Identity of a payload without artwork or raw elapsed time, so a periodic
+// resync does not re-emit for a player that is only advancing.
 static NSString *signatureFor(NSDictionary *info, BOOL isPlaying, NSDictionary *identity) {
     NSArray *keys = @[
         (NSString *)kMRMediaRemoteNowPlayingInfoTitle,
@@ -408,15 +449,21 @@ static NSString *signatureFor(NSDictionary *info, BOOL isPlaying, NSDictionary *
     }
     [parts addObject:isPlaying ? @"1" : @"0"];
     [parts addObject:identity[(NSString *)kBundleIdentifier] ?: @""];
+    [parts addObject:playbackAnchor(info)];
     return [parts componentsJoinedByString:@"\x1f"];
 }
 
 static void emitForClient(id client, BOOL isPlaying, BOOL force, dispatch_block_t done) {
     id path = playerPathForClient(client);
+    if (path == nil) {
+        fetchAndProcess(0, done);
+        return;
+    }
     NSDictionary *identity = identityForClient(client);
     // Metadata first, without artwork: cheap enough to poll.
     _getInfoForPlayer(path, false, _queue, ^(CFDictionaryRef information, void *error) {
         NSDictionary *info = (NSDictionary *)information;
+        debugLog(@"info %@ keys=%lu", identity[(NSString *)kBundleIdentifier], (unsigned long)info.count);
         if (info.count == 0) {
             if (force || ![_lastSignature isEqualToString:@"NIL"]) printNil();
             callDone(done);
@@ -427,13 +474,20 @@ static void emitForClient(id client, BOOL isPlaying, BOOL force, dispatch_block_
             return;
         }
         NSString *signature = signatureFor(info, isPlaying, identity);
-        if (!force && [signature isEqualToString:_lastSignature]) {
+        BOOL unchanged = !force && [signature isEqualToString:_lastSignature];
+        if (unchanged && _lastEmitHadArtwork) {
             callDone(done);
             return;
         }
         _getInfoForPlayer(path, true, _queue, ^(CFDictionaryRef fullInformation, void *fullError) {
             NSDictionary *full = fullInformation ? (NSDictionary *)fullInformation : info;
+            BOOL hasArtwork = [full[(NSString *)kMRMediaRemoteNowPlayingInfoArtworkData] length] > 0;
+            if (unchanged && !hasArtwork) {
+                callDone(done);
+                return;
+            }
             setLastSignature(signature);
+            _lastEmitHadArtwork = hasArtwork;
             processNowPlayingInfoWithIdentity(full, isPlaying, identity);
             callDone(done);
         });
@@ -447,8 +501,10 @@ static void resolveAndEmit(BOOL force, dispatch_block_t done) {
         fetchAndProcess(0, done);
         return;
     }
+    debugLog(@"resolve force=%d", force);
     _getClients(_queue, ^(CFArrayRef clientsRef) {
         NSArray *clients = clientsRef ? [[(NSArray *)clientsRef copy] autorelease] : @[];
+        debugLog(@"clients=%lu", (unsigned long)clients.count);
         if (clients.count == 0) {
             fetchAndProcess(0, done);
             return;
@@ -458,14 +514,19 @@ static void resolveAndEmit(BOOL force, dispatch_block_t done) {
             for (NSUInteger i = 0; i < clients.count; i++) [states addObject:@0];
             dispatch_group_t group = dispatch_group_create();
             for (NSUInteger i = 0; i < clients.count; i++) {
+                id path = playerPathForClient(clients[i]);
+                if (path == nil) continue; // stays 0: not playing
                 dispatch_group_enter(group);
-                _getStateForPlayer(playerPathForClient(clients[i]), _queue, ^(unsigned int state) {
+                debugLog(@"state request %@", effectiveBundleId(clients[i]));
+                _getStateForPlayer(path, _queue, ^(unsigned int state) {
+                    debugLog(@"state %@ = %u", effectiveBundleId(clients[i]), state);
                     states[i] = @(state);
                     dispatch_group_leave(group);
                 });
             }
             dispatch_group_notify(group, _queue, ^{
                 NSUInteger index = chooseClient(clients, states, electedPID);
+                debugLog(@"chose %@ elected=%d", effectiveBundleId(clients[index]), electedPID);
                 BOOL playing = states[index].unsignedIntValue == kMRPlaybackStatePlaying;
                 emitForClient(clients[index], playing, force, done);
             });
