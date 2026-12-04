@@ -470,6 +470,9 @@ static void emitForClient(id client, BOOL isPlaying, BOOL force, dispatch_block_
             return;
         }
         if (!hasTitle(info)) {
+            // A player with no current item (queue ended) still lists a
+            // client. Say nothing is playing, or the last track looks live.
+            if (!isPlaying && (force || ![_lastSignature isEqualToString:@"NIL"])) printNil();
             callDone(done);
             return;
         }
