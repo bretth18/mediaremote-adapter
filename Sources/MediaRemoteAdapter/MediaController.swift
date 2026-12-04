@@ -23,6 +23,27 @@ public class MediaController {
         signal(SIGPIPE, SIG_IGN)
     }()
 
+    /// Bundle identifier of the app whose player to report, or nil to let
+    /// the helper choose (the elected app if playing, else any playing app).
+    /// The system election is sticky on macOS 27: a paused app can hold it
+    /// while another keeps playing, so naming the app avoids losing it.
+    public var preferredBundleIdentifier: String? {
+        didSet {
+            guard preferredBundleIdentifier != oldValue, listeningProcess?.isRunning == true else { return }
+            sendCommand(["set_preferred_bundle", preferredBundleIdentifier ?? "any"])
+        }
+    }
+
+    private static let preferredBundleEnvironmentKey = "MEDIAREMOTE_PREFERRED_BUNDLE_ID"
+
+    /// Environment for helper processes, carrying the preferred bundle so
+    /// restarts and one-shot reads honor it.
+    private var helperEnvironment: [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        environment[Self.preferredBundleEnvironmentKey] = preferredBundleIdentifier
+        return environment
+    }
+
     public var onTrackInfoReceived: ((TrackInfo?) -> Void)?
     public var onListenerTerminated: (() -> Void)?
     public var onDecodingError: ((Error, Data) -> Void)?
@@ -52,6 +73,7 @@ public class MediaController {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
         process.arguments = [scriptPath, libraryPath] + arguments
+        process.environment = helperEnvironment
 
         let outputPipe = Pipe()
         process.standardOutput = outputPipe
@@ -118,6 +140,7 @@ public class MediaController {
         var callbackExecuted = false
 
         getProcess.arguments = [scriptPath, libraryPath, "get"]
+        getProcess.environment = helperEnvironment
 
         let outputPipe = Pipe()
         getProcess.standardOutput = outputPipe
@@ -191,6 +214,7 @@ public class MediaController {
         listeningProcess?.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
 
         listeningProcess?.arguments = [scriptPath, libraryPath, "loop"]
+        listeningProcess?.environment = helperEnvironment
 
         let inputPipe = Pipe()
         listeningProcess?.standardInput = inputPipe

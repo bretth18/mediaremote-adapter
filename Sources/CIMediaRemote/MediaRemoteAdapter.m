@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -172,33 +175,68 @@ static void appForPID(int pid, void (^block)(NSRunningApplication *)) {
     }
 }
 
-// Centralized function to process track info.
-// It converts, filters, and prints the final JSON data.
-static void processNowPlayingInfo(NSDictionary *nowPlayingInfo, BOOL isPlaying, NSRunningApplication *application) {
+// Last emitted state, so the periodic resync stays quiet when nothing
+// changed. Only touched on _queue.
+static NSString *_lastSignature = nil;
+
+static void setLastSignature(NSString *signature) {
+    [_lastSignature release];
+    _lastSignature = [signature copy];
+}
+
+static void printNil(void) {
+    setLastSignature(@"NIL");
+    printOut(@"NIL");
+}
+
+static BOOL hasTitle(NSDictionary *nowPlayingInfo) {
+    id title = nowPlayingInfo[(NSString *)kMRMediaRemoteNowPlayingInfoTitle];
+    return [title isKindOfClass:[NSString class]] && [(NSString *)title length] > 0;
+}
+
+// Converts, filters, and prints the final JSON data. identity holds the
+// bundleIdentifier/applicationName/PID keys of the source app, if known.
+static void processNowPlayingInfoWithIdentity(NSDictionary *nowPlayingInfo, BOOL isPlaying, NSDictionary *identity) {
     if (nowPlayingInfo == nil || [nowPlayingInfo count] == 0) {
-        printOut(@"NIL");
+        printNil();
         return;
     }
-    id title = nowPlayingInfo[(NSString *)kMRMediaRemoteNowPlayingInfoTitle];
-    if (title == nil || title == [NSNull null] || ([title isKindOfClass:[NSString class]] && [(NSString *)title length] == 0)) return;
+    if (!hasTitle(nowPlayingInfo)) return;
 
     NSMutableDictionary *data = convertNowPlayingInformation(nowPlayingInfo);
     [data setObject:@(isPlaying) forKey:(NSString *)kIsPlaying];
-    if (application) {
-        data[(NSString *)kBundleIdentifier] = application.bundleIdentifier;
-        data[(NSString *)kApplicationName] = application.localizedName;
-        data[(NSString *)kPID] = [NSString stringWithFormat:@"%d", application.processIdentifier];
+    if (identity) {
+        [data addEntriesFromDictionary:identity];
     }
 
     printData(data);
 }
 
-// Fetches all necessary information (track info, playing state, PID)
-// and passes it to the processing function.
-static void fetchAndProcess(int pid) {
+static NSDictionary *identityForApplication(NSRunningApplication *application) {
+    if (application == nil) return nil;
+    return @{
+        (NSString *)kBundleIdentifier : application.bundleIdentifier,
+        (NSString *)kApplicationName : application.localizedName ?: application.bundleIdentifier,
+        (NSString *)kPID : [NSString stringWithFormat:@"%d", application.processIdentifier],
+    };
+}
+
+// Centralized function to process track info.
+static void processNowPlayingInfo(NSDictionary *nowPlayingInfo, BOOL isPlaying, NSRunningApplication *application) {
+    processNowPlayingInfoWithIdentity(nowPlayingInfo, isPlaying, identityForApplication(application));
+}
+
+static void callDone(dispatch_block_t done) {
+    if (done) done();
+}
+
+// Legacy path: reads only the system-elected now-playing client. Used when
+// the per-player API is unavailable.
+static void fetchAndProcess(int pid, dispatch_block_t done) {
     MRMediaRemoteGetNowPlayingInfo(_queue, ^(CFDictionaryRef information) {
         if (information == NULL) {
-            printOut(@"NIL");
+            printNil();
+            callDone(done);
             return;
         }
         NSDictionary *infoDict = [(__bridge NSDictionary *)information copy];
@@ -216,6 +254,7 @@ static void fetchAndProcess(int pid) {
                 } else {
                     processNowPlayingInfo(infoDict, isPlaying, nil);
                 }
+                callDone(done);
             };
 
             if (pid > 0) {
@@ -225,6 +264,212 @@ static void fetchAndProcess(int pid) {
                     processWithPid(fetchedPid);
                 });
             }
+        });
+    });
+}
+
+#pragma mark - Per-player resolution
+
+// The system elects one "now playing" client. On macOS 27 that election
+// stays with the last client that started playing, even after it pauses
+// while another app keeps playing. Reading every client's own player and
+// choosing here keeps a still-playing app visible.
+
+typedef void (*MRGetClientsFn)(dispatch_queue_t, void (^)(CFArrayRef));
+typedef void (*MRGetInfoForPlayerFn)(id, Boolean, dispatch_queue_t, void (^)(CFDictionaryRef, void *));
+typedef void (*MRGetStateForPlayerFn)(id, dispatch_queue_t, void (^)(unsigned int));
+typedef id (*MRGetLocalOriginFn)(void);
+
+static const unsigned int kMRPlaybackStatePlaying = 1;
+
+static MRGetClientsFn _getClients = NULL;
+static MRGetInfoForPlayerFn _getInfoForPlayer = NULL;
+static MRGetStateForPlayerFn _getStateForPlayer = NULL;
+static MRGetLocalOriginFn _getLocalOrigin = NULL;
+
+// Lowercased bundle identifier to prefer, or nil to choose automatically.
+// Only touched on _queue after bootstrap.
+static NSString *_preferredBundleId = nil;
+
+static void setPreferredBundleId(NSString *bundleId) {
+    NSString *trimmed = [bundleId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    [_preferredBundleId release];
+    _preferredBundleId = nil;
+    if (trimmed.length > 0 && ![trimmed isEqualToString:@"any"]) {
+        _preferredBundleId = [[trimmed lowercaseString] copy];
+    }
+}
+
+static BOOL perPlayerAvailable(void) {
+    static BOOL available = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+        if (!handle) return;
+        _getClients = (MRGetClientsFn)dlsym(handle, "MRMediaRemoteGetNowPlayingClients");
+        _getInfoForPlayer = (MRGetInfoForPlayerFn)dlsym(handle, "MRMediaRemoteGetNowPlayingInfoForPlayer");
+        _getStateForPlayer = (MRGetStateForPlayerFn)dlsym(handle, "MRMediaRemoteGetPlaybackStateForPlayer");
+        _getLocalOrigin = (MRGetLocalOriginFn)dlsym(handle, "MRMediaRemoteGetLocalOrigin");
+        Class pathClass = objc_getClass("MRPlayerPath");
+        available = _getClients && _getInfoForPlayer && _getStateForPlayer && pathClass &&
+            [pathClass instancesRespondToSelector:NSSelectorFromString(@"initWithOrigin:client:player:")];
+    });
+    return available;
+}
+
+static id clientValue(id client, NSString *key) {
+    if (![client respondsToSelector:NSSelectorFromString(key)]) return nil;
+    return [client valueForKey:key];
+}
+
+static id playerPathForClient(id client) {
+    id origin = _getLocalOrigin ? _getLocalOrigin() : nil;
+    id path = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+        [objc_getClass("MRPlayerPath") alloc],
+        NSSelectorFromString(@"initWithOrigin:client:player:"),
+        origin, client, nil);
+    return [path autorelease];
+}
+
+// Web content plays from a helper process (com.apple.WebKit.GPU); report
+// the app that owns it.
+static NSString *effectiveBundleId(id client) {
+    NSString *parent = clientValue(client, @"parentApplicationBundleIdentifier");
+    if ([parent isKindOfClass:[NSString class]] && parent.length > 0) return parent;
+    NSString *bundle = clientValue(client, @"bundleIdentifier");
+    return [bundle isKindOfClass:[NSString class]] ? bundle : nil;
+}
+
+static int clientPID(id client) {
+    NSNumber *pid = clientValue(client, @"processIdentifier");
+    return [pid isKindOfClass:[NSNumber class]] ? pid.intValue : 0;
+}
+
+static NSDictionary *identityForClient(id client) {
+    NSString *bundleId = effectiveBundleId(client);
+    NSString *name = nil;
+    int pid = clientPID(client);
+    if (bundleId) {
+        NSRunningApplication *app = [[NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId] firstObject];
+        if (app) {
+            name = app.localizedName;
+            pid = app.processIdentifier;
+        }
+    }
+    if (name == nil) {
+        NSString *displayName = clientValue(client, @"displayName");
+        if ([displayName isKindOfClass:[NSString class]]) name = displayName;
+    }
+    NSMutableDictionary *identity = [NSMutableDictionary dictionary];
+    if (bundleId) identity[(NSString *)kBundleIdentifier] = bundleId;
+    if (name) identity[(NSString *)kApplicationName] = name;
+    if (pid > 0) identity[(NSString *)kPID] = [NSString stringWithFormat:@"%d", pid];
+    return identity;
+}
+
+// Preferred app (playing first), then the elected client if it is
+// playing, then any playing client, then the elected client.
+static NSUInteger chooseClient(NSArray *clients, NSArray<NSNumber *> *states, int electedPID) {
+    NSInteger elected = -1, firstPlaying = -1, preferred = -1, preferredPlaying = -1;
+    for (NSUInteger i = 0; i < clients.count; i++) {
+        id client = clients[i];
+        BOOL playing = states[i].unsignedIntValue == kMRPlaybackStatePlaying;
+        if (elected < 0 && electedPID > 0 && clientPID(client) == electedPID) elected = (NSInteger)i;
+        if (firstPlaying < 0 && playing) firstPlaying = (NSInteger)i;
+        if (_preferredBundleId && [[effectiveBundleId(client) lowercaseString] isEqualToString:_preferredBundleId]) {
+            if (preferred < 0) preferred = (NSInteger)i;
+            if (preferredPlaying < 0 && playing) preferredPlaying = (NSInteger)i;
+        }
+    }
+    if (preferredPlaying >= 0) return (NSUInteger)preferredPlaying;
+    if (preferred >= 0) return (NSUInteger)preferred;
+    if (elected >= 0 && states[elected].unsignedIntValue == kMRPlaybackStatePlaying) return (NSUInteger)elected;
+    if (firstPlaying >= 0) return (NSUInteger)firstPlaying;
+    if (elected >= 0) return (NSUInteger)elected;
+    return 0;
+}
+
+// Identity of a payload without artwork, elapsed time or timestamp, so a
+// periodic resync does not re-emit for a player that is only advancing.
+static NSString *signatureFor(NSDictionary *info, BOOL isPlaying, NSDictionary *identity) {
+    NSArray *keys = @[
+        (NSString *)kMRMediaRemoteNowPlayingInfoTitle,
+        (NSString *)kMRMediaRemoteNowPlayingInfoArtist,
+        (NSString *)kMRMediaRemoteNowPlayingInfoAlbum,
+        (NSString *)kMRMediaRemoteNowPlayingInfoDuration,
+        (NSString *)kMRMediaRemoteNowPlayingInfoPlaybackRate,
+        (NSString *)kMRMediaRemoteNowPlayingInfoContentItemIdentifier,
+        @"kMRMediaRemoteNowPlayingInfoArtworkIdentifier",
+    ];
+    NSMutableArray *parts = [NSMutableArray arrayWithCapacity:keys.count + 2];
+    for (NSString *key in keys) {
+        id value = info[key];
+        [parts addObject:value ? [value description] : @""];
+    }
+    [parts addObject:isPlaying ? @"1" : @"0"];
+    [parts addObject:identity[(NSString *)kBundleIdentifier] ?: @""];
+    return [parts componentsJoinedByString:@"\x1f"];
+}
+
+static void emitForClient(id client, BOOL isPlaying, BOOL force, dispatch_block_t done) {
+    id path = playerPathForClient(client);
+    NSDictionary *identity = identityForClient(client);
+    // Metadata first, without artwork: cheap enough to poll.
+    _getInfoForPlayer(path, false, _queue, ^(CFDictionaryRef information, void *error) {
+        NSDictionary *info = (NSDictionary *)information;
+        if (info.count == 0) {
+            if (force || ![_lastSignature isEqualToString:@"NIL"]) printNil();
+            callDone(done);
+            return;
+        }
+        if (!hasTitle(info)) {
+            callDone(done);
+            return;
+        }
+        NSString *signature = signatureFor(info, isPlaying, identity);
+        if (!force && [signature isEqualToString:_lastSignature]) {
+            callDone(done);
+            return;
+        }
+        _getInfoForPlayer(path, true, _queue, ^(CFDictionaryRef fullInformation, void *fullError) {
+            NSDictionary *full = fullInformation ? (NSDictionary *)fullInformation : info;
+            setLastSignature(signature);
+            processNowPlayingInfoWithIdentity(full, isPlaying, identity);
+            callDone(done);
+        });
+    });
+}
+
+// Resolves which client to report and prints it. force re-emits even when
+// nothing changed (events, explicit requests); the periodic resync does not.
+static void resolveAndEmit(BOOL force, dispatch_block_t done) {
+    if (!perPlayerAvailable()) {
+        fetchAndProcess(0, done);
+        return;
+    }
+    _getClients(_queue, ^(CFArrayRef clientsRef) {
+        NSArray *clients = clientsRef ? [[(NSArray *)clientsRef copy] autorelease] : @[];
+        if (clients.count == 0) {
+            fetchAndProcess(0, done);
+            return;
+        }
+        MRMediaRemoteGetNowPlayingApplicationPID(_queue, ^(int electedPID) {
+            NSMutableArray<NSNumber *> *states = [NSMutableArray arrayWithCapacity:clients.count];
+            for (NSUInteger i = 0; i < clients.count; i++) [states addObject:@0];
+            dispatch_group_t group = dispatch_group_create();
+            for (NSUInteger i = 0; i < clients.count; i++) {
+                dispatch_group_enter(group);
+                _getStateForPlayer(playerPathForClient(clients[i]), _queue, ^(unsigned int state) {
+                    states[i] = @(state);
+                    dispatch_group_leave(group);
+                });
+            }
+            dispatch_group_notify(group, _queue, ^{
+                NSUInteger index = chooseClient(clients, states, electedPID);
+                BOOL playing = states[index].unsignedIntValue == kMRPlaybackStatePlaying;
+                emitForClient(clients[index], playing, force, done);
+            });
+            dispatch_release(group);
         });
     });
 }
@@ -264,6 +509,11 @@ static void setupParentMonitoring(void) {
 // C function implementations to be called from Perl
 void bootstrap(void) {
     _queue = dispatch_queue_create("mediaremote-adapter", DISPATCH_QUEUE_SERIAL);
+
+    const char *preferred = getenv("MEDIAREMOTE_PREFERRED_BUNDLE_ID");
+    if (preferred != NULL) {
+        setPreferredBundleId([NSString stringWithUTF8String:preferred]);
+    }
 
     // Set up parent process monitoring
     setupParentMonitoring();
@@ -318,6 +568,9 @@ static void executeInlineCommand(NSString *line) {
         MRMediaRemoteSetShuffleMode([parts[1] intValue]);
     } else if ([cmd isEqualToString:@"set_repeat_mode"] && parts.count >= 2) {
         MRMediaRemoteSetRepeatMode([parts[1] intValue]);
+    } else if ([cmd isEqualToString:@"set_preferred_bundle"]) {
+        setPreferredBundleId(parts.count >= 2 ? parts[1] : nil);
+        resolveAndEmit(YES, nil);
     } else {
         printErr([NSString stringWithFormat:@"Unknown inline command: %@", cmd]);
     }
@@ -389,8 +642,22 @@ void loop(void) {
     // have to wait for a media change event.
     // We schedule this on our serial queue to ensure the run loop is active.
     dispatch_async(_queue, ^{
-        fetchAndProcess(0);
+        resolveAndEmit(YES, nil);
     });
+
+    // A non-elected player's changes do not reliably post notifications,
+    // so resync periodically. Quiet unless the resolved state changed.
+    if (perPlayerAvailable()) {
+        dispatch_source_t resync = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+        dispatch_source_set_timer(resync,
+                                  dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                                  3 * NSEC_PER_SEC,
+                                  1 * NSEC_PER_SEC);
+        dispatch_source_set_event_handler(resync, ^{
+            resolveAndEmit(NO, nil);
+        });
+        dispatch_resume(resync);
+    }
 
     void (^handler)(NSNotification *) = ^(NSNotification *notification) {
       // If there's an existing block scheduled, cancel it.
@@ -400,9 +667,13 @@ void loop(void) {
 
       // Create a new block to be executed after the delay.
       _debounce_block = dispatch_block_create(0, ^{
-          id pidValue = notification.userInfo[(NSString *)kMRMediaRemoteNowPlayingApplicationPIDUserInfoKey];
-          int pid = (pidValue != nil) ? [pidValue intValue] : 0;
-          fetchAndProcess(pid);
+          if (perPlayerAvailable()) {
+              resolveAndEmit(YES, nil);
+          } else {
+              id pidValue = notification.userInfo[(NSString *)kMRMediaRemoteNowPlayingApplicationPIDUserInfoKey];
+              int pid = (pidValue != nil) ? [pidValue intValue] : 0;
+              fetchAndProcess(pid, nil);
+          }
       });
       
       // Schedule the new block to run after a 100ms delay.
@@ -532,6 +803,17 @@ void set_repeat_mode(void) {
 
 void get(void) {
     __block BOOL completed = NO;
+
+    if (perPlayerAvailable()) {
+        dispatch_async(_queue, ^{
+            resolveAndEmit(YES, ^{ completed = YES; });
+        });
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+        while (!completed && [[NSDate date] compare:deadline] == NSOrderedAscending) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+        }
+        return;
+    }
 
     MRMediaRemoteGetNowPlayingInfo(_queue, ^(CFDictionaryRef information) {
         if (information == NULL) {
